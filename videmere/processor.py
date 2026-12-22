@@ -49,6 +49,30 @@ def note_for(error: Exception) -> Note:
     return Note.UNEXPECTED
 
 
+def existing_output(ffmpeg: str, job: Job) -> Path | None:
+    if job.dst.exists():
+        # All formats share the output folder; a video made in another format is made again.
+        made_as = media.profile_of(ffmpeg, job.dst) if job.is_video else None
+        return job.dst if made_as in (None, job.profile.key) else None
+    # An original copied because encoding made it bigger keeps its own extension.
+    same_ext = job.dst.with_suffix(job.src.suffix)
+    return same_ext if job.is_video and same_ext.exists() else None
+
+
+def inspect(ffmpeg: str, job: Job) -> None:
+    """Works out how much encoding a queued video needs, so the time left can be estimated."""
+    try:
+        if existing_output(ffmpeg, job):
+            job.cost = 0.0
+            return
+        info = media.probe(ffmpeg, job.src)
+        if info.has_video:
+            job.still = media.is_still(ffmpeg, job.src, info.duration)
+        job.cost = media.encode_cost(info, bool(job.still), job.profile)
+    except Exception:  # the estimate is a nicety; a file it cannot read fails properly later
+        job.cost = 0.0
+
+
 class Processor:
     def __init__(self, ffmpeg: str, on_event: EventHandler):
         self.ffmpeg = ffmpeg
@@ -70,7 +94,7 @@ class Processor:
         part = job.dst.with_name(job.dst.name + PART_SUFFIX)
         try:
             job.src_size = job.src.stat().st_size
-            existing = self._existing_output(job)
+            existing = existing_output(self.ffmpeg, job)
             if existing:
                 job.status, job.note = Status.SKIPPED, Note.ALREADY_DONE
                 job.dst_size = existing.stat().st_size
@@ -107,14 +131,6 @@ class Processor:
                     pass
             self.on_event(job, Event.FINISHED, 1.0)
 
-    @staticmethod
-    def _existing_output(job: Job) -> Path | None:
-        if job.dst.exists():
-            return job.dst
-        # An original copied because encoding made it bigger keeps its own extension.
-        same_ext = job.dst.with_suffix(job.src.suffix)
-        return same_ext if job.is_video and same_ext.exists() else None
-
     def _encode(self, job: Job, part: Path) -> Path:
         info = media.probe(self.ffmpeg, job.src)
         if not info.has_video and not info.has_audio:
@@ -122,10 +138,14 @@ class Processor:
         if not info.has_video:
             return self._copy_original(job, part, Note.NO_PICTURE)
 
-        screen = media.is_screen_recording(self.ffmpeg, job.src, info.duration)
+        if job.still is None:
+            job.still = media.is_still(self.ffmpeg, job.src, info.duration)
+        still = job.still
+        if job.cost is None:
+            job.cost = media.encode_cost(info, still, job.profile)
         if self.cancelled:
             raise Cancelled
-        args = media.encode_args(self.ffmpeg, job.src, part, screen, info.has_audio, job.profile)
+        args = media.encode_args(self.ffmpeg, job.src, part, still, info.audio_tracks, job.profile)
         self._run_ffmpeg(args, job, info.duration)
 
         out = media.probe(self.ffmpeg, part)

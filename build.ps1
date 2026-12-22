@@ -55,6 +55,8 @@ VSVersionInfo(
 )
 "@ | Set-Content build\version.txt -Encoding ascii
 
+# PyInstaller logs to stderr; when output is redirected, Windows PowerShell would take that as an error.
+$ErrorActionPreference = "Continue"
 & $python -m PyInstaller --noconfirm --clean --windowed --onedir `
     --name $Name --icon "$PSScriptRoot\assets\icon.ico" --version-file "$PSScriptRoot\build\version.txt" `
     --add-data "$PSScriptRoot\assets\icon.ico;assets" `
@@ -62,6 +64,7 @@ VSVersionInfo(
     --collect-all tkinterdnd2 `
     --specpath build `
     run.py
+$ErrorActionPreference = "Stop"
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 
 $app = "dist\$Name"

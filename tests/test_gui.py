@@ -4,7 +4,7 @@ import tkinter as tk
 import pytest
 
 from videmere import __version__, gui, system
-from videmere.jobs import Status
+from videmere.jobs import Job, Status
 from conftest import touch
 
 
@@ -84,7 +84,8 @@ def test_the_chosen_format_is_used_and_remembered(app, tmp_path):
     app.format_var.set("whatsapp")
     app._on_format_change()
     app.add_paths([str(touch(tmp_path / "a.mp4"))])
-    assert app.batch[0].dst == tmp_path / "WhatsApp için" / "a.mp4"
+    assert app.batch[0].profile.key == "whatsapp"
+    assert app.batch[0].dst == tmp_path / "videmere" / "a.mp4"
     assert system.load_settings() == {"format": "whatsapp"}
 
 
@@ -97,3 +98,17 @@ def test_settings_menu(app):
     system.write_log("test", "x")
     app._refresh_menu()
     assert app.menu.entrycget(gui.LOG_LABEL, "state") == "normal"
+
+
+def test_time_left_follows_encoding_work_not_file_size(app, tmp_path, monkeypatch):
+    def job(cost, still, status, size):
+        return Job(tmp_path / "a.mp4", tmp_path / "b.mp4", True, status=status, src_size=size,
+                   still=still, cost=cost)
+    game = job(1000.0, False, Status.RUNNING, 10**8)
+    lesson = job(1000.0, True, Status.QUEUED, 10**9)  # ten times bigger file, same work
+    app.speeds = {True: [4.0, 1000.0]}  # an earlier lesson took 4 s per 1000 megapixels
+    monkeypatch.setattr(gui.time, "monotonic", lambda: 100.0)
+    app.current, app.current_fraction, app.started_at = game, 0.5, 97.0
+    assert app._seconds_left([game, lesson]) == pytest.approx(3.0 + 4.0)
+    lesson.cost = None  # not looked at yet
+    assert app._seconds_left([game, lesson]) is None

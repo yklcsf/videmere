@@ -14,15 +14,19 @@ IGNORED_FILES = {"desktop.ini", "thumbs.db", ".ds_store"}
 PART_SUFFIX = ".part"
 
 
+# Every format writes to the same place: 'D:\\Videos' gives 'D:\\Videos (videmere)'.
+OUTPUT_NAME = "videmere"
+
+
 @dataclass(frozen=True)
 class Profile:
     key: str
-    folder_name: str
 
 
-SMALL = Profile("small", "Küçültülmüş")
-WHATSAPP = Profile("whatsapp", "WhatsApp için")
-PROFILES = {p.key: p for p in (SMALL, WHATSAPP)}
+QUALITY = Profile("quality")
+SMALLEST = Profile("smallest")
+WHATSAPP = Profile("whatsapp")
+PROFILES = {p.key: p for p in (QUALITY, SMALLEST, WHATSAPP)}
 
 
 class Status(StrEnum):
@@ -55,12 +59,15 @@ class Job:
     src: Path
     dst: Path
     is_video: bool
-    profile: Profile = SMALL
+    profile: Profile = QUALITY
     label: str = ""
     status: Status = Status.QUEUED
     note: Note | None = None
     src_size: int = 0
     dst_size: int = 0
+    still: bool | None = None
+    # Megapixels to encode, for the time estimate; None until the video has been looked at.
+    cost: float | None = None
 
     @property
     def key(self) -> str:
@@ -72,19 +79,18 @@ def is_video(path: Path) -> bool:
 
 
 def is_output_folder(path: Path) -> bool:
-    return any(path.name == p.folder_name or path.name.endswith(f" ({p.folder_name})")
-               for p in PROFILES.values())
+    return path.name == OUTPUT_NAME or path.name.endswith(f" ({OUTPUT_NAME})")
 
 
-def output_root(folder: Path, profile: Profile = SMALL) -> Path:
-    """'D:\\Videos' becomes 'D:\\Videos (Küçültülmüş)'; a drive root gets a subfolder instead."""
+def output_root(folder: Path) -> Path:
+    """A drive root gets a subfolder instead of a sibling."""
     if folder.parent == folder:
-        return folder / profile.folder_name
-    return folder.parent / f"{folder.name} ({profile.folder_name})"
+        return folder / OUTPUT_NAME
+    return folder.parent / f"{folder.name} ({OUTPUT_NAME})"
 
 
 def plan(paths: list[str | Path], seen: set[str] | None = None,
-         profile: Profile = SMALL) -> tuple[list[Job], list[Path]]:
+         profile: Profile = QUALITY) -> tuple[list[Job], list[Path]]:
     """Returns the jobs for the given files and folders, and their output roots.
 
     Pass the same `seen` set between calls to skip sources that are already planned.
@@ -113,7 +119,7 @@ def plan(paths: list[str | Path], seen: set[str] | None = None,
         if path.is_dir():
             if is_output_folder(path):
                 continue
-            root = output_root(path, profile)
+            root = output_root(path)
             roots.append(root)
             for dirpath, dirnames, filenames in os.walk(path):
                 folder = Path(dirpath)
@@ -125,7 +131,7 @@ def plan(paths: list[str | Path], seen: set[str] | None = None,
                     rel = src.relative_to(path)
                     add(src, root / rel, str(Path(path.name) / rel))
         elif path.is_file() and is_video(path) and not is_output_folder(path.parent):
-            root = path.parent / profile.folder_name
+            root = path.parent / OUTPUT_NAME
             if root not in roots:
                 roots.append(root)
             add(path, root / path.name, path.name)

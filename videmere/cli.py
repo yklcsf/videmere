@@ -1,14 +1,15 @@
-"""Console mode: python -m videmere --console [--whatsapp] <files or folders>"""
+"""Console mode: python -m videmere --console [--smallest | --whatsapp] <files or folders>"""
 from __future__ import annotations
 
 import sys
 
 from . import media, text
-from .jobs import SMALL, WHATSAPP, Job, Status, plan
+from .jobs import QUALITY, SMALLEST, WHATSAPP, Job, Status, plan
 from .processor import Event, Processor
 from .system import keep_awake
 
-USAGE = "Kullanım: --console [--whatsapp] <dosya ya da klasör>..."
+USAGE = "Kullanım: --console [--smallest | --whatsapp] <dosya ya da klasör>..."
+FLAGS = {"--smallest": SMALLEST, "--whatsapp": WHATSAPP}
 
 
 def result_line(job: Job) -> str:
@@ -25,8 +26,8 @@ def main(args: list[str]) -> int:
     for stream in (sys.stdout, sys.stderr):
         if stream:
             stream.reconfigure(encoding="utf-8")
-    profile = WHATSAPP if "--whatsapp" in args else SMALL
-    paths = [a for a in args if a != "--whatsapp"]
+    profile = next((FLAGS[a] for a in args if a in FLAGS), QUALITY)
+    paths = [a for a in args if a not in FLAGS]
     if not paths:
         print(USAGE, file=sys.stderr)
         return 2

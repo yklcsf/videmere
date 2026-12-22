@@ -15,10 +15,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
-from . import APP_NAME, __version__, media, system, text, update
+from . import APP_NAME, __version__, instance, media, system, text, update
 from .dropzone import DropZone
-from .jobs import PROFILES, SMALL, VIDEO_EXTENSIONS, WHATSAPP, Job, Note, Profile, Status, plan
-from .processor import Event, Processor
+from .jobs import PROFILES, QUALITY, SMALLEST, VIDEO_EXTENSIONS, WHATSAPP, Job, Note, Profile, Status, plan
+from .processor import Event, Processor, inspect
 from .theme import (AMBER, FONT, GREEN, LINK, MUTED, RED, SLATE, WORDMARK_FALLBACK, WORDMARK_FILE,
                     WORDMARK_FONT, WORDMARK_SIZE)
 
@@ -28,10 +28,12 @@ except ImportError:
     TkinterDnD = None
 
 FORMATS = (
-    (SMALL, "En küçük boyut",
-     "Dosyalar en çok küçülür. WhatsApp ve bazı eski cihazlar bu videoları açamaz."),
-    (WHATSAPP, "WhatsApp uyumlu",
-     "WhatsApp dahil her yerde oynar. Dosyalar biraz daha büyük olur."),
+    (QUALITY, "Kalite", "AV1",
+     "Görüntü neredeyse hiç değişmez, dosya yine çok küçülür. WhatsApp ve bazı eski cihazlar açamaz."),
+    (SMALLEST, "Boyut", "AV1",
+     "Dosya en çok küçülür, görüntü biraz yumuşar. WhatsApp ve bazı eski cihazlar açamaz."),
+    (WHATSAPP, "Uyumluluk", "H.264",
+     "WhatsApp dahil her telefonda ve bilgisayarda oynar. Görüntü 720p'ye iner."),
 )
 SENDTO_LABEL = "Sağ tık › Gönder menüsüne ekle"
 DESKTOP_LABEL = "Masaüstüne kısayol koy"
@@ -40,6 +42,7 @@ POLL_MS = 100
 
 BATCH_OVER = "batch_over"
 UPDATE_FOUND = "update_found"
+HANDED_OVER = "handed_over"
 
 
 def row_tag(job: Job) -> str:
@@ -75,6 +78,9 @@ class App:
         self.current: Job | None = None
         self.current_fraction = 0.0
         self.list_open = False
+        self.inspector: threading.Thread | None = None
+        # still? -> [seconds, megapixels] of finished encodes, for the time estimate
+        self.speeds: dict[bool, list[float]] = {}
 
         root.title(APP_NAME)
         root.geometry("760x560")
@@ -91,6 +97,7 @@ class App:
         style.configure("Title.TLabel", font=(wordmark_family(self.root), WORDMARK_SIZE), foreground=SLATE)
         style.configure("Muted.TLabel", foreground=MUTED)
         style.configure("Format.TRadiobutton", font=(FONT, 10))
+        style.configure("Codec.TLabel", font=(FONT, 8), foreground=MUTED)
         style.configure("Treeview", rowheight=28, font=(FONT, 9))
         style.configure("Treeview.Heading", font=(FONT, 9))
 
@@ -135,12 +142,15 @@ class App:
     def _build_formats(self, parent: ttk.Frame) -> None:
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(10, 0))
-        saved = PROFILES.get(self.settings.get("format", ""), SMALL)
+        saved = PROFILES.get(self.settings.get("format", ""), QUALITY)
         self.format_var = tk.StringVar(value=saved.key)
-        for profile, label, _ in FORMATS:
+        for profile, label, codec, _ in FORMATS:
             ttk.Radiobutton(row, text=label, value=profile.key, variable=self.format_var,
                             style="Format.TRadiobutton", command=self._on_format_change
-                            ).pack(side="left", padx=(0, 18))
+                            ).pack(side="left")
+            tag = ttk.Label(row, text=codec, style="Codec.TLabel")
+            tag.pack(side="left", padx=(1, 18), pady=(2, 0))
+            tag.bind("<Button-1>", lambda _e, key=profile.key: self._pick_format(key))
         self.format_hint = ttk.Label(parent, style="Muted.TLabel")
         self.format_hint.pack(fill="x", pady=(2, 12))
         wrap(self.format_hint)
@@ -194,7 +204,11 @@ class App:
         return PROFILES[self.format_var.get()]
 
     def _show_format_hint(self) -> None:
-        self.format_hint.configure(text=next(hint for p, _, hint in FORMATS if p is self.profile))
+        self.format_hint.configure(text=next(hint for p, *_, hint in FORMATS if p is self.profile))
+
+    def _pick_format(self, key: str) -> None:
+        self.format_var.set(key)
+        self._on_format_change()
 
     def _on_format_change(self) -> None:
         self._show_format_hint()
@@ -286,6 +300,9 @@ class App:
         return bool(self.worker and self.worker.is_alive())
 
     def _start_worker(self) -> None:
+        if not (self.inspector and self.inspector.is_alive()):
+            self.inspector = threading.Thread(target=self._inspect_queue, daemon=True)
+            self.inspector.start()
         if self._running():
             return
         self.processor = Processor(self.ffmpeg, lambda *event: self.events.put(event))
@@ -306,6 +323,15 @@ class App:
         finally:
             system.keep_awake(False)
             self.events.put((None, BATCH_OVER, None))
+
+    def _inspect_queue(self) -> None:
+        """Looks at queued videos ahead of time, so the time left covers all of them."""
+        while True:
+            with self.lock:
+                job = next((j for j in self.pending if j.is_video and j.cost is None), None)
+            if job is None:
+                return
+            inspect(self.ffmpeg, job)
 
     def _stop(self) -> None:
         if self.processor:
@@ -342,18 +368,39 @@ class App:
             if value:
                 self._show_update(*value)
             return
+        if kind == HANDED_OVER:
+            self._come_forward()
+            if value:
+                self.add_paths(value)
+            return
         if kind == Event.STARTED:
             self.current, self.current_fraction, self.started_at = job, 0.0, time.monotonic()
         elif kind == Event.PROGRESS:
             self.current_fraction = value
         elif kind == Event.FINISHED:
             if job is self.current:
+                if job.status == Status.DONE and job.cost:
+                    speed = self.speeds.setdefault(bool(job.still), [0.0, 0.0])
+                    speed[0] += time.monotonic() - self.started_at
+                    speed[1] += job.cost
                 self.current, self.current_fraction = None, 0.0
             if job.status == Status.CANCELLED:
                 self.seen.discard(job.key)
         if job.is_video:
             self._update_row(job)
         self._update_progress()
+
+    def receive(self, paths: list[str]) -> None:
+        """Paths from a second start of the program; called from another thread."""
+        self.events.put((None, HANDED_OVER, paths))
+
+    def _come_forward(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        # Windows keeps a background window from taking focus; a moment on top still shows it.
+        self.root.attributes("-topmost", True)
+        self.root.after(300, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
 
     def _show_update(self, version: str, url: str) -> None:
         if not url.startswith("https://github.com/"):
@@ -379,15 +426,38 @@ class App:
         done = sum(1 for j in videos if j.status not in (Status.QUEUED, Status.RUNNING))
         self.progress.configure(value=(done + self.current_fraction) / len(videos) * 1000)
         line = f"{min(done + 1, len(videos))}/{len(videos)} video"
-        job = self.current
-        if job and self.current_fraction > 0.03 and job.src_size:
-            # Assumes the queued videos go at the speed of the current one.
-            elapsed = time.monotonic() - self.started_at
-            rate = self.current_fraction * job.src_size / max(elapsed, 0.1)
-            waiting = sum(j.src_size for j in videos if j.status == Status.QUEUED)
-            seconds = ((1 - self.current_fraction) * job.src_size + waiting) / max(rate, 1)
+        seconds = self._seconds_left(videos)
+        if seconds is not None:
             line += f" · {text.remaining(seconds)}"
         self.status.configure(text=line)
+
+    def _seconds_left(self, videos: list[Job]) -> float | None:
+        """Time left, or None while there is not enough to go on.
+
+        Encoding time follows the megapixels to make (media.encode_cost) far better than file size
+        or length: a long lesson and a short game recording can take the same time.
+        """
+        queued = [j for j in videos if j.status == Status.QUEUED]
+        if any(j.cost is None for j in queued):
+            return None
+        speeds = {still: seconds / cost for still, (seconds, cost) in self.speeds.items()}
+        job, fraction = self.current, self.current_fraction
+        elapsed = time.monotonic() - self.started_at
+        if job and job.cost and fraction > 0.03:
+            # The video being made is the freshest measure of this computer's speed.
+            speeds[bool(job.still)] = elapsed / (fraction * job.cost)
+        if not speeds:
+            return None
+        fallback = sum(speeds.values()) / len(speeds)
+        left = sum(j.cost * speeds.get(bool(j.still), fallback) for j in queued)
+        if job:
+            if fraction > 0.03:
+                left += elapsed / fraction * (1 - fraction)
+            elif job.cost:
+                left += job.cost * speeds.get(bool(job.still), fallback)
+            else:
+                return None
+        return left
 
     def _finish_batch(self) -> None:
         if self._running():
@@ -439,12 +509,16 @@ def wrap(label: ttk.Label) -> None:
 
 def run(paths: list[str]) -> int:
     if system.WINDOWS:
+        # This start was made by the user, so it may let the open window come to the front.
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except (AttributeError, OSError):
             pass
         # Show our own icon in the taskbar instead of Python's.
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_NAME)
+    if instance.hand_over(paths):
+        return 0
     assets = system.base_dir() / "assets"
     system.load_font(assets / "fonts" / WORDMARK_FILE)
     root = TkinterDnD.Tk() if TkinterDnD else tk.Tk()
@@ -455,6 +529,10 @@ def run(paths: list[str]) -> int:
     ffmpeg = media.find_ffmpeg()
     problem = media.check_ffmpeg(ffmpeg)
     app = App(root, None if problem else ffmpeg, problem)
+    # Two starts at the same moment: the one that lost the race hands over after all.
+    if instance.listen(app.receive) is None and instance.hand_over(paths):
+        root.destroy()
+        return 0
     if problem:
         root.after(200, lambda: messagebox.showerror(APP_NAME, problem))
     elif paths:

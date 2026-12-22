@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from videmere import media
 from videmere.jobs import Job, Note, Status
 from videmere.processor import Cancelled, Event, Processor
 from videmere.system import log_file
@@ -76,8 +77,9 @@ def test_a_missing_source_fails_and_is_logged(tmp_path):
     assert str(job.src) in log_file().read_text(encoding="utf-8")
 
 
-def test_an_existing_output_is_skipped(tmp_path):
+def test_an_existing_output_is_skipped(tmp_path, monkeypatch):
     job = make_job(tmp_path)
     touch(job.dst, 4)
+    monkeypatch.setattr(media, "profile_of", lambda ffmpeg, video: job.profile.key)
     Processor("ffmpeg", lambda *a: None).process(job)
     assert (job.status, job.note, job.dst_size) == (Status.SKIPPED, Note.ALREADY_DONE, 4)
